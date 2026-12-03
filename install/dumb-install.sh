@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Shared runtime code must be readable by service UIDs; private state uses explicit modes.
+umask 0022
 
 # Copyright (c) 2021-2026 community-scripts ORG
 # Author: I-am-PUID-0
@@ -159,6 +161,35 @@ setup_dumb_hwaccel() (
   setup_hwaccel "$@"
 )
 
+# Keep these wrappers identical in ct/dumb.sh and install/dumb-install.sh.
+setup_dumb_nodejs() (
+  NODE_VERSION="24" NODE_MODULE="corepack,pnpm@^10" setup_nodejs || return "$?"
+  if ! node -e 'const match = /^24\.(\d+)\.\d+$/.exec(process.versions.node); if (!match || Number(match[1]) < 15) process.exit(1);'; then
+    msg_error "DUMB requires Node.js >=24.15.0 <25; native runtime reconciliation stopped"
+    return 100
+  fi
+  if ! command -v corepack >/dev/null || ! command -v pnpm >/dev/null; then
+    msg_error "DUMB requires Corepack and pnpm; native runtime reconciliation stopped"
+    return 100
+  fi
+)
+
+configure_dumb_runtime_profile() (
+  cat <<'EOF' >/etc/profile.d/dumb.sh
+export PATH="/opt/dumb/venv/bin:/usr/lib/postgresql/16/bin:/usr/local/go/bin:$PATH"
+EOF
+  chmod 0644 /etc/profile.d/dumb.sh
+)
+
+prepare_dumb_pgadmin_assets() (
+  local controller_root="$1"
+  # Older controller releases predate signed asset preparation.
+  [[ -f "$controller_root/scripts/prepare_pgadmin_assets.py" ]] || return 0
+  [[ -x /pgadmin/venv/bin/python ]] || return 0
+  $STD env COREPACK_ENABLE_DOWNLOAD_PROMPT=0 PYTHONPATH="$controller_root" \
+    /pgadmin/venv/bin/python "$controller_root/scripts/prepare_pgadmin_assets.py"
+)
+
 msg_info "Installing DUMB System Dependencies"
 $STD apt install -y \
   build-essential \
@@ -178,6 +209,8 @@ $STD apt install -y \
   libgif-dev \
   libpixman-1-dev \
   librsvg2-dev \
+  libvips-dev \
+  gpgv \
   python3-dev \
   python3-venv
 msg_ok "Installed DUMB System Dependencies"
@@ -185,7 +218,7 @@ msg_ok "Installed DUMB System Dependencies"
 # Reuse core GPU selection and preserve Intel legacy OpenCL during updates.
 setup_dumb_hwaccel
 setup_ffmpeg
-NODE_VERSION="24" NODE_MODULE="pnpm@^10" setup_nodejs
+setup_dumb_nodejs
 setup_go
 setup_dumb_dotnet
 UV_PYTHON_INSTALL_DIR="/opt/dumb-python" PYTHON_VERSION="3.11" setup_uv
@@ -200,7 +233,7 @@ ln -sfn "$PYTHON_312" /usr/local/bin/python3.12
 msg_ok "Configured DUMB Python Runtime Links"
 
 PG_VERSION="16" setup_postgresql
-$STD apt install -y postgresql-server-dev-16 postgresql-contrib-16 pgagent
+$STD apt install -y postgresql-server-dev-16 postgresql-contrib-16 postgresql-16-pgvector pgagent
 systemctl disable -q postgresql
 if pg_lsclusters --no-header 2>/dev/null | awk '$1 == "16" && $2 == "main" { found=1 } END { exit !found }'; then
   systemctl stop postgresql postgresql@16-main.service
@@ -269,8 +302,12 @@ cd /opt/dumb || exit 1
 $STD env \
   VIRTUAL_ENV=/opt/dumb/venv \
   POETRY_VIRTUALENVS_CREATE=false \
+  POETRY_INSTALLER_PARALLEL=false \
   /opt/poetry/bin/poetry install --only main --no-root --sync --no-interaction
 $STD /opt/dumb/venv/bin/python -m pip check
+if grep -qF '"backports.zstd"' /opt/dumb/pyproject.toml; then
+  $STD /opt/dumb/venv/bin/python -c 'from backports import zstd; assert zstd.decompress(zstd.compress(b"installation-codec-check")) == b"installation-codec-check"'
+fi
 msg_ok "Set up DUMB Controller Environment"
 
 install -d -m 0755 /etc/dumb
@@ -296,6 +333,7 @@ if grep -qF 'pkg_resources' "$PASSLIB_PWD"; then
   exit 1
 fi
 $STD /pgadmin/venv/bin/python -c 'from passlib.pwd import genword; assert genword(entropy=12)'
+prepare_dumb_pgadmin_assets /opt/dumb
 msg_ok "Set up pgAdmin Environment"
 
 msg_info "Configuring DUMB"
@@ -351,9 +389,7 @@ user_allow_other
 EOF
   fi
 fi
-cat <<'EOF' >/etc/profile.d/dumb.sh
-export PATH="/opt/dumb/venv/bin:/usr/lib/postgresql/16/bin:/usr/local/go/bin:$PATH"
-EOF
+configure_dumb_runtime_profile
 msg_ok "Configured DUMB"
 
 msg_info "Creating DUMB Service"

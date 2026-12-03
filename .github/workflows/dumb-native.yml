@@ -7,6 +7,7 @@ on:
       - "install/dumb-install.sh"
       - "tools/tests/dumb-dotnet.sh"
       - "tools/tests/dumb-opencl.sh"
+      - "tools/tests/dumb-runtime.sh"
       - ".github/workflows/dumb-native.yml"
   push:
     branches: [main, feat/dumb]
@@ -15,6 +16,7 @@ on:
       - "install/dumb-install.sh"
       - "tools/tests/dumb-dotnet.sh"
       - "tools/tests/dumb-opencl.sh"
+      - "tools/tests/dumb-runtime.sh"
       - ".github/workflows/dumb-native.yml"
   workflow_dispatch:
 
@@ -26,6 +28,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Node.js for native runtime regression
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: Check out unchanged shared engine
         uses: actions/checkout@v4
         with:
@@ -36,3 +42,5 @@ jobs:
         run: bash tools/tests/dumb-dotnet.sh .test-core
       - name: Test DUMB Intel OpenCL setup against upstream core
         run: bash tools/tests/dumb-opencl.sh .test-core
+      - name: Test DUMB Node.js, pgAdmin assets and native dependencies
+        run: bash tools/tests/dumb-runtime.sh

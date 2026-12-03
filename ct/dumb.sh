@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Shared runtime code must be readable by service UIDs; private state uses explicit modes.
+umask 0022
 # Engine comes from community-scripts/core; this repo only ships the scripts.
 # A local core checkout wins (COMMUNITY_SCRIPTS_CORE_DIR, else a sibling ../core),
 # so a fork or branch of core can be tested without editing this file.
@@ -174,6 +176,35 @@ setup_dumb_hwaccel() (
   setup_hwaccel "$@"
 )
 
+# Keep these wrappers identical in ct/dumb.sh and install/dumb-install.sh.
+setup_dumb_nodejs() (
+  NODE_VERSION="24" NODE_MODULE="corepack,pnpm@^10" setup_nodejs || return "$?"
+  if ! node -e 'const match = /^24\.(\d+)\.\d+$/.exec(process.versions.node); if (!match || Number(match[1]) < 15) process.exit(1);'; then
+    msg_error "DUMB requires Node.js >=24.15.0 <25; native runtime reconciliation stopped"
+    return 100
+  fi
+  if ! command -v corepack >/dev/null || ! command -v pnpm >/dev/null; then
+    msg_error "DUMB requires Corepack and pnpm; native runtime reconciliation stopped"
+    return 100
+  fi
+)
+
+configure_dumb_runtime_profile() (
+  cat <<'EOF' >/etc/profile.d/dumb.sh
+export PATH="/opt/dumb/venv/bin:/usr/lib/postgresql/16/bin:/usr/local/go/bin:$PATH"
+EOF
+  chmod 0644 /etc/profile.d/dumb.sh
+)
+
+prepare_dumb_pgadmin_assets() (
+  local controller_root="$1"
+  # Older controller releases predate signed asset preparation.
+  [[ -f "$controller_root/scripts/prepare_pgadmin_assets.py" ]] || return 0
+  [[ -x /pgadmin/venv/bin/python ]] || return 0
+  $STD env COREPACK_ENABLE_DOWNLOAD_PROMPT=0 PYTHONPATH="$controller_root" \
+    /pgadmin/venv/bin/python "$controller_root/scripts/prepare_pgadmin_assets.py"
+)
+
 function update_script() {
   header_info
   check_container_storage
@@ -346,6 +377,10 @@ EOF
     exit
   fi
 
+  msg_info "Reconciling DUMB Native Runtime Profile"
+  configure_dumb_runtime_profile
+  msg_ok "Reconciled DUMB Native Runtime Profile"
+
   msg_info "Reconciling DUMB Native Service Supervision"
   configure_native_supervision
   msg_ok "Reconciled DUMB Native Service Supervision"
@@ -404,37 +439,44 @@ EOF
   fi
   ((source_changed)) && update_available=1
 
-  if ((update_available)); then
-    msg_info "Reconciling DUMB System Dependencies"
-    $STD apt install -y \
-      build-essential \
-      pkg-config \
-      libxml2-utils \
-      libffi-dev \
-      libpq-dev \
-      libfuse-dev \
-      libfuse3-dev \
-      fuse3 \
-      mesa-va-drivers \
-      mesa-vulkan-drivers \
-      vainfo \
-      libcairo2-dev \
-      libpango1.0-dev \
-      libjpeg-dev \
-      libgif-dev \
-      libpixman-1-dev \
-      librsvg2-dev \
-      python3-dev \
-      python3-venv \
-      postgresql-server-dev-16 \
-      postgresql-contrib-16 \
-      pgagent
-    msg_ok "Reconciled DUMB System Dependencies"
+  # Helper fixes must also repair an installation already on its selected head.
+  msg_info "Reconciling DUMB System Dependencies"
+  $STD apt install -y \
+    build-essential \
+    pkg-config \
+    libxml2-utils \
+    libffi-dev \
+    libpq-dev \
+    libfuse-dev \
+    libfuse3-dev \
+    fuse3 \
+    mesa-va-drivers \
+    mesa-vulkan-drivers \
+    vainfo \
+    libcairo2-dev \
+    libpango1.0-dev \
+    libjpeg-dev \
+    libgif-dev \
+    libpixman-1-dev \
+    librsvg2-dev \
+    libvips-dev \
+    gpgv \
+    python3-dev \
+    python3-venv \
+    postgresql-server-dev-16 \
+    postgresql-contrib-16 \
+    postgresql-16-pgvector \
+    pgagent
+  msg_ok "Reconciled DUMB System Dependencies"
+  setup_dumb_nodejs
+  if ((!update_available)); then
+    prepare_dumb_pgadmin_assets /opt/dumb
+  fi
 
+  if ((update_available)); then
     # Reuse core GPU selection and preserve Intel legacy OpenCL during updates.
     ENABLE_GPU="${ENABLE_GPU:-yes}" setup_dumb_hwaccel
     setup_ffmpeg
-    NODE_VERSION="24" NODE_MODULE="pnpm@^10" setup_nodejs
     setup_go
     setup_dumb_dotnet
     UV_PYTHON_INSTALL_DIR="/opt/dumb-python" PYTHON_VERSION="3.11" setup_uv
@@ -462,29 +504,34 @@ EOF
     if ! (
       set -e
       if [[ -n "$controller_branch" ]]; then
-        CLEAN_INSTALL=1 fetch_and_deploy_gh_branch "dumb" "I-am-PUID-0/DUMB" "$controller_branch" "$candidate_dir"
+        CLEAN_INSTALL=1 fetch_and_deploy_gh_branch "dumb" "I-am-PUID-0/DUMB" "$controller_branch" "$candidate_dir" || exit "$?"
       else
-        CLEAN_INSTALL=1 fetch_and_deploy_gh_release "dumb" "I-am-PUID-0/DUMB" "tarball" "latest" "$candidate_dir"
+        CLEAN_INSTALL=1 fetch_and_deploy_gh_release "dumb" "I-am-PUID-0/DUMB" "tarball" "latest" "$candidate_dir" || exit "$?"
       fi
 
-      $STD uv venv --seed --python 3.11 "$candidate_dir/venv"
+      $STD uv venv --seed --python 3.11 "$candidate_dir/venv" || exit "$?"
       if [[ ! -x /opt/poetry/bin/poetry ]]; then
-        $STD uv venv --seed --python 3.11 /opt/poetry
+        $STD uv venv --seed --python 3.11 /opt/poetry || exit "$?"
       fi
-      $STD uv pip install --python /opt/poetry/bin/python --upgrade poetry
-      cd "$candidate_dir"
+      $STD uv pip install --python /opt/poetry/bin/python --upgrade poetry || exit "$?"
+      cd "$candidate_dir" || exit "$?"
       $STD env \
         VIRTUAL_ENV="$candidate_dir/venv" \
         POETRY_VIRTUALENVS_CREATE=false \
-        /opt/poetry/bin/poetry install --only main --no-root --sync --no-interaction
-      $STD "$candidate_dir/venv/bin/python" -m pip check
-      $STD /opt/poetry/bin/poetry check
-      $STD "$candidate_dir/venv/bin/python" -m compileall -q -x '/tests/' "$candidate_dir"
-      $STD "$candidate_dir/venv/bin/python" -c 'import fastapi, jsonschema, psutil, uvicorn'
-      [[ -s "$candidate_dir/main.py" ]]
-      [[ -s "$candidate_dir/healthcheck.py" ]]
-      [[ -s "$candidate_dir/utils/dumb_config.json" ]]
-      [[ -s "$candidate_dir/utils/dumb_config_schema.json" ]]
+        POETRY_INSTALLER_PARALLEL=false \
+        /opt/poetry/bin/poetry install --only main --no-root --sync --no-interaction || exit "$?"
+      $STD "$candidate_dir/venv/bin/python" -m pip check || exit "$?"
+      if grep -qF '"backports.zstd"' "$candidate_dir/pyproject.toml"; then
+        $STD "$candidate_dir/venv/bin/python" -c 'from backports import zstd; assert zstd.decompress(zstd.compress(b"installation-codec-check")) == b"installation-codec-check"' || exit "$?"
+      fi
+      $STD /opt/poetry/bin/poetry check || exit "$?"
+      $STD "$candidate_dir/venv/bin/python" -m compileall -q -x '/tests/' "$candidate_dir" || exit "$?"
+      $STD "$candidate_dir/venv/bin/python" -c 'import fastapi, jsonschema, psutil, uvicorn' || exit "$?"
+      [[ -s "$candidate_dir/main.py" ]] || exit 1
+      [[ -s "$candidate_dir/healthcheck.py" ]] || exit 1
+      [[ -s "$candidate_dir/utils/dumb_config.json" ]] || exit 1
+      [[ -s "$candidate_dir/utils/dumb_config_schema.json" ]] || exit 1
+      prepare_dumb_pgadmin_assets "$candidate_dir" || exit "$?"
     ); then
       rollback_dumb_update "The DUMB controller candidate failed validation"
     fi
