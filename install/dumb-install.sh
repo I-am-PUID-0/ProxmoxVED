@@ -191,6 +191,8 @@ prepare_dumb_pgadmin_assets() (
 )
 
 msg_info "Installing DUMB System Dependencies"
+# SABnzbd needs official UnRAR even when GPU/non-free driver setup is disabled.
+_add_debian_nonfree "$(get_os_info codename)" || exit "$?"
 $STD apt install -y \
   build-essential \
   pkg-config \
@@ -211,6 +213,9 @@ $STD apt install -y \
   librsvg2-dev \
   libvips-dev \
   gpgv \
+  par2 \
+  unrar \
+  7zip \
   python3-dev \
   python3-venv
 msg_ok "Installed DUMB System Dependencies"

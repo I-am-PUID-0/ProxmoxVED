@@ -126,25 +126,52 @@ rm "$fixture_dir/pgadmin/venv/bin/python"
 prepare_dumb_pgadmin_assets "$controller_root" || fail 'absent pgAdmin runtime was rejected'
 ! grep -qx python "$fixture_dir/events" || fail 'nonexecutable pgAdmin runtime was invoked'
 
+nonfree_status=0
+get_os_info() {
+  [[ "$1" == codename ]] || fail 'unexpected native repository OS query'
+  printf 'trixie\n'
+}
+_add_debian_nonfree() {
+  [[ "$1" == trixie ]] || fail 'non-free repository uses the wrong Debian release'
+  printf 'nonfree %s\n' "$1" >>"$fixture_dir/events"
+  return "$nonfree_status"
+}
 apt() {
   [[ "$1" == install && "$2" == -y ]] || fail 'unexpected apt command'
   shift 2
+  if [[ " $* " == *' unrar '* ]]; then
+    grep -qxF 'nonfree trixie' "$fixture_dir/events" || fail 'UnRAR installation preceded non-free repository setup'
+  fi
   printf '%s\n' "$@" >>"$fixture_dir/packages"
 }
 for script in ct/dumb.sh install/dumb-install.sh; do
+  : >"$fixture_dir/events"
   : >"$fixture_dir/packages"
   # Execute the actual multiline package commands, plus the installer's
   # PostgreSQL package command. Skip the independent GPU failure handler.
   awk '
+    /^[[:space:]]*_add_debian_nonfree / { print }
     /^[[:space:]]*\$STD apt install -y/ && !/\|\|/ { capture=1 }
     capture { print; if ($0 !~ /\\[[:space:]]*$/) capture=0 }
   ' "$repo_root/$script" >"$fixture_dir/apt-commands"
   [[ -s "$fixture_dir/apt-commands" ]] || fail "$script has no dependency installation"
   # shellcheck source=/dev/null
   source "$fixture_dir/apt-commands"
-  for package in gpgv libvips-dev postgresql-16-pgvector; do
+  for package in gpgv libvips-dev postgresql-16-pgvector par2 unrar 7zip; do
     grep -qxF "$package" "$fixture_dir/packages" || fail "$script does not install $package"
   done
+  # Enabling a repository must fail before any packages or controller state
+  # change, including when Bash evaluates the extracted source conditionally.
+  : >"$fixture_dir/packages"
+  nonfree_status=37
+  status=0
+  (
+    # shellcheck source=/dev/null
+    source "$fixture_dir/apt-commands"
+  ) || status=$?
+  [[ "$status" == 37 ]] || fail "$script ignored a non-free repository failure"
+  [[ ! -s "$fixture_dir/packages" ]] || fail "$script installed packages after repository failure"
+  nonfree_status=0
 done
 
 # Evaluate the reconciliation segment on the no-controller-update path. Stop
@@ -166,7 +193,8 @@ test_node_version=24.15.0
 source "$fixture_dir/same-head"
 grep -qx node "$fixture_dir/events" || fail 'same-head update did not reconcile Node.js'
 grep -qxF 'assets /opt/dumb' "$fixture_dir/events" || fail 'same-head update did not reconcile pgAdmin assets'
-for package in gpgv libvips-dev postgresql-16-pgvector; do
+grep -qxF 'nonfree trixie' "$fixture_dir/events" || fail 'same-head update did not prepare non-free download tools'
+for package in gpgv libvips-dev postgresql-16-pgvector par2 unrar 7zip; do
   grep -qxF "$package" "$fixture_dir/packages" || fail "same-head update did not repair $package"
 done
 
@@ -247,4 +275,4 @@ for candidate_failure in success legacy fetch venv poetry-bootstrap poetry-insta
     ! grep -qx complete "$fixture_dir/events" || fail "candidate continued after $candidate_failure failure"
   fi
 done
-printf 'PASS: DUMB service-readable runtime/profile permissions, Node.js bounds, pgAdmin assets, install/same-head dependencies, and candidate failure preservation\n'
+printf 'PASS: DUMB service-readable runtime/profile permissions, Node.js bounds, pgAdmin assets, install/same-head dependencies, non-free download tools, and candidate failure preservation\n'

@@ -441,6 +441,8 @@ EOF
 
   # Helper fixes must also repair an installation already on its selected head.
   msg_info "Reconciling DUMB System Dependencies"
+  # SABnzbd needs official UnRAR even when GPU/non-free driver setup is disabled.
+  _add_debian_nonfree "$(get_os_info codename)" || exit "$?"
   $STD apt install -y \
     build-essential \
     pkg-config \
@@ -461,6 +463,9 @@ EOF
     librsvg2-dev \
     libvips-dev \
     gpgv \
+    par2 \
+    unrar \
+    7zip \
     python3-dev \
     python3-venv \
     postgresql-server-dev-16 \
