@@ -7,7 +7,7 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 real_node=$(command -v node) || fail 'Node.js is required to execute the runtime guard'
 export STD=""
 
-for wrapper in setup_dumb_nodejs configure_dumb_runtime_profile prepare_dumb_pgadmin_assets; do
+for wrapper in setup_dumb_nodejs configure_dumb_runtime_profile prepare_dumb_pgadmin_assets prepare_dumb_chaptarr_tools; do
   for script in ct/dumb.sh install/dumb-install.sh; do
     sed -n "/^${wrapper}() (/,/^)/p" "$repo_root/$script" >"$fixture_dir/$(basename "$script").${wrapper}"
     [[ -s "$fixture_dir/$(basename "$script").${wrapper}" ]] || fail "$script has no $wrapper wrapper"
@@ -126,6 +126,71 @@ rm "$fixture_dir/pgadmin/venv/bin/python"
 prepare_dumb_pgadmin_assets "$controller_root" || fail 'absent pgAdmin runtime was rejected'
 ! grep -qx python "$fixture_dir/events" || fail 'nonexecutable pgAdmin runtime was invoked'
 
+# Exercise the selected controller's standalone tool helper with no live Python,
+# packages, services or application directories. The helper path may contain spaces.
+# shellcheck source=/dev/null
+source "$fixture_dir/dumb.sh.prepare_dumb_chaptarr_tools"
+chaptarr_check_status=1
+chaptarr_install_status=0
+chaptarr_package_status=0
+chaptarr_simulate_activated=0
+python3() {
+  [[ "$1" == "$controller_root/scripts/install_chaptarr_tools.py" ]] || fail 'conversion tools used the wrong selected source or lost path quoting'
+  [[ "$2" == --prefix && "$3" == /opt/chaptarr-tools ]] || fail 'conversion tools selected an unexpected shared prefix'
+  if [[ $# == 4 && "$4" == --check ]]; then
+    printf 'check\n' >>"$fixture_dir/events"
+    return "$chaptarr_check_status"
+  fi
+  [[ $# == 3 ]] || fail 'conversion helper received unexpected arguments'
+  printf 'install\n' >>"$fixture_dir/events"
+  if [[ "$chaptarr_simulate_activated" == 1 ]]; then
+    : >"$fixture_dir/activated-tools"
+    : >"$fixture_dir/retained-tool-backup"
+  fi
+  return "$chaptarr_install_status"
+}
+apt() {
+  [[ "$1" == install && "$2" == -y ]] || fail 'unexpected conversion prerequisite command'
+  shift 2
+  printf 'apt\n' >>"$fixture_dir/events"
+  printf '%s\n' "$@" >>"$fixture_dir/packages"
+  return "$chaptarr_package_status"
+}
+: >"$fixture_dir/events"
+prepare_dumb_chaptarr_tools "$controller_root" || fail 'legacy controller without tool helper was rejected'
+[[ ! -s "$fixture_dir/events" ]] || fail 'legacy controller installed optional conversion prerequisites'
+: >"$controller_root/scripts/install_chaptarr_tools.py"
+: >"$fixture_dir/events"
+: >"$fixture_dir/packages"
+prepare_dumb_chaptarr_tools "$controller_root" || fail 'selected conversion tool helper failed'
+[[ "$(cat "$fixture_dir/events")" == $'check\napt\ninstall' ]] || fail 'conversion repair did not check before provisioning and install'
+for package in php-cli php-mbstring php-xml php-curl php-zip ffmpeg build-essential cmake ninja-build; do
+  grep -qxF "$package" "$fixture_dir/packages" || fail "conversion tools omitted prerequisite $package"
+done
+! grep -Eq '^(apache2|nginx|php-fpm)$' "$fixture_dir/packages" || fail 'conversion tools installed an HTTP server'
+chaptarr_check_status=0
+: >"$fixture_dir/events"
+: >"$fixture_dir/packages"
+prepare_dumb_chaptarr_tools "$controller_root" || fail 'healthy conversion tools were rejected'
+[[ "$(cat "$fixture_dir/events")" == check && ! -s "$fixture_dir/packages" ]] || fail 'healthy conversion tools caused package or binary changes'
+chaptarr_check_status=1
+chaptarr_package_status=33
+: >"$fixture_dir/events"
+status=0
+prepare_dumb_chaptarr_tools "$controller_root" || status=$?
+[[ "$status" == 33 ]] || fail 'conversion prerequisite failure was ignored'
+! grep -qx install "$fixture_dir/events" || fail 'conversion tool build continued after prerequisite failure'
+chaptarr_package_status=0
+chaptarr_install_status=29
+chaptarr_simulate_activated=1
+status=0
+prepare_dumb_chaptarr_tools "$controller_root" || status=$?
+[[ "$status" == 29 ]] || fail 'conversion helper failure was ignored'
+[[ -e "$fixture_dir/activated-tools" && -e "$fixture_dir/retained-tool-backup" ]] || fail 'conversion error handling removed an activated bundle or its recovery material'
+unset -f python3 apt
+# Fresh installs must prepare the tools from their selected controller checkout.
+grep -qxF 'prepare_dumb_chaptarr_tools /opt/dumb || exit "$?"' "$repo_root/install/dumb-install.sh" || fail 'fresh install omitted selected-controller conversion tooling'
+
 nonfree_status=0
 get_os_info() {
   [[ "$1" == codename ]] || fail 'unexpected native repository OS query'
@@ -150,6 +215,9 @@ for script in ct/dumb.sh install/dumb-install.sh; do
   # Execute the actual multiline package commands, plus the installer's
   # PostgreSQL package command. Skip the independent GPU failure handler.
   awk '
+    /^prepare_dumb_chaptarr_tools\(\) \(/ { conversion_wrapper=1 }
+    conversion_wrapper && /^\)/ { conversion_wrapper=0; next }
+    conversion_wrapper { next }
     /^[[:space:]]*_add_debian_nonfree / { print }
     /^[[:space:]]*\$STD apt install -y/ && !/\|\|/ { capture=1 }
     capture { print; if ($0 !~ /\\[[:space:]]*$/) capture=0 }
@@ -185,6 +253,11 @@ awk '
 msg_info() { :; }
 msg_ok() { :; }
 prepare_dumb_pgadmin_assets() { printf 'assets %s\n' "$1" >>"$fixture_dir/events"; }
+chaptarr_same_head_status=0
+prepare_dumb_chaptarr_tools() {
+  printf 'chaptarr-tools %s\n' "$1" >>"$fixture_dir/events"
+  return "$chaptarr_same_head_status"
+}
 export update_available=0
 test_node_version=24.15.0
 : >"$fixture_dir/events"
@@ -193,10 +266,24 @@ test_node_version=24.15.0
 source "$fixture_dir/same-head"
 grep -qx node "$fixture_dir/events" || fail 'same-head update did not reconcile Node.js'
 grep -qxF 'assets /opt/dumb' "$fixture_dir/events" || fail 'same-head update did not reconcile pgAdmin assets'
+grep -qxF 'chaptarr-tools /opt/dumb' "$fixture_dir/events" || fail 'same-head update did not reconcile conversion tools'
 grep -qxF 'nonfree trixie' "$fixture_dir/events" || fail 'same-head update did not prepare non-free download tools'
 for package in gpgv libvips-dev postgresql-16-pgvector par2 unrar 7zip; do
   grep -qxF "$package" "$fixture_dir/packages" || fail "same-head update did not repair $package"
 done
+
+# Conversion prerequisite failure must stop even in a caller-tested subshell.
+chaptarr_same_head_status=41
+: >"$fixture_dir/events"
+status=0
+(
+  # shellcheck source=/dev/null
+  source "$fixture_dir/same-head"
+  printf 'complete\n' >>"$fixture_dir/events"
+) || status=$?
+[[ "$status" == 41 ]] || fail 'same-head conversion failure was ignored'
+! grep -qx complete "$fixture_dir/events" || fail 'same-head update continued after conversion failure'
+chaptarr_same_head_status=0
 
 # Keep Bash's original conditional-subshell context: set -e alone is disabled
 # there. A failed candidate operation must explicitly stop before activation.
@@ -252,7 +339,12 @@ prepare_dumb_pgadmin_assets() {
   [[ "$1" == "$candidate_dir" ]] || fail 'candidate assets used deployed controller source'
   [[ "$candidate_failure" != assets ]] || return 31
 }
-for candidate_failure in success legacy fetch venv poetry-bootstrap poetry-install pip-check codec poetry-check compile imports assets missing:main.py missing:healthcheck.py missing:utils/dumb_config.json missing:utils/dumb_config_schema.json; do
+prepare_dumb_chaptarr_tools() {
+  printf 'chaptarr-tools\n' >>"$fixture_dir/events"
+  [[ "$1" == "$candidate_dir" ]] || fail 'candidate conversion tools used deployed controller source'
+  [[ "$candidate_failure" != chaptarr-tools ]] || return 31
+}
+for candidate_failure in success legacy fetch venv poetry-bootstrap poetry-install pip-check codec poetry-check compile imports assets chaptarr-tools missing:main.py missing:healthcheck.py missing:utils/dumb_config.json missing:utils/dumb_config_schema.json; do
   rm -rf "$candidate_dir"
   : >"$fixture_dir/events"
   status=0
@@ -269,10 +361,30 @@ for candidate_failure in success legacy fetch venv poetry-bootstrap poetry-insta
       grep -qx codec "$fixture_dir/events" || fail 'candidate codec smoke was not executed'
     fi
     grep -qx assets "$fixture_dir/events" || fail 'candidate assets were not prepared'
+    grep -qx chaptarr-tools "$fixture_dir/events" || fail 'candidate conversion tools were not prepared'
     grep -qx complete "$fixture_dir/events" || fail 'valid candidate did not finish'
   else
     [[ "$status" != 0 ]] || fail "failed $candidate_failure candidate was accepted"
     ! grep -qx complete "$fixture_dir/events" || fail "candidate continued after $candidate_failure failure"
   fi
 done
-printf 'PASS: DUMB service-readable runtime/profile permissions, Node.js bounds, pgAdmin assets, install/same-head dependencies, non-free download tools, and candidate failure preservation\n'
+# A conversion helper may have activated its bundle before reporting backup
+# cleanup failure. Native controller rollback must not stop the old controller
+# or delete that independent bundle/recovery material before activation.
+sed -n '/^  rollback_dumb_update() {/,/^  }/p' "$repo_root/ct/dumb.sh" >"$fixture_dir/rollback-controller"
+# shellcheck source=/dev/null
+source "$fixture_dir/rollback-controller"
+activated=0
+marker_created=0
+candidate_dir="$fixture_dir/failed-controller-candidate"
+mkdir "$candidate_dir"
+restore_backup() { printf 'restore-controller-marker\n' >>"$fixture_dir/events"; }
+systemctl() { fail 'pre-activation controller rollback attempted a service operation'; }
+: >"$fixture_dir/events"
+status=0
+(rollback_dumb_update 'injected conversion backup-cleanup failure') || status=$?
+[[ "$status" == 1 ]] || fail 'failed conversion candidate incorrectly reported native update success'
+[[ ! -e "$candidate_dir" ]] || fail 'failed controller candidate was not removed'
+[[ -e "$fixture_dir/activated-tools" && -e "$fixture_dir/retained-tool-backup" ]] || fail 'controller rollback changed independent conversion tools or their recovery material'
+grep -qx restore-controller-marker "$fixture_dir/events" || fail 'controller update marker was not restored'
+printf 'PASS: DUMB service-readable runtime/profile permissions, Node.js bounds, pgAdmin assets, install/same-head dependencies, non-free download tools, selected-controller conversion tooling, and candidate failure preservation\n'

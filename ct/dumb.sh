@@ -205,6 +205,28 @@ prepare_dumb_pgadmin_assets() (
     /pgadmin/venv/bin/python "$controller_root/scripts/prepare_pgadmin_assets.py"
 )
 
+# Keep this wrapper identical in ct/dumb.sh and install/dumb-install.sh.
+prepare_dumb_chaptarr_tools() (
+  local controller_root="$1"
+  # Older controllers do not include the optional conversion tool contract.
+  [[ -f "$controller_root/scripts/install_chaptarr_tools.py" ]] || return 0
+  if $STD python3 "$controller_root/scripts/install_chaptarr_tools.py" --prefix /opt/chaptarr-tools --check; then
+    return 0
+  fi
+  # CLI-only PHP: never install or enable an HTTP server for audiobook tools.
+  $STD apt install -y \
+    php-cli \
+    php-mbstring \
+    php-xml \
+    php-curl \
+    php-zip \
+    ffmpeg \
+    build-essential \
+    cmake \
+    ninja-build || return "$?"
+  $STD python3 "$controller_root/scripts/install_chaptarr_tools.py" --prefix /opt/chaptarr-tools
+)
+
 function update_script() {
   header_info
   check_container_storage
@@ -476,6 +498,7 @@ EOF
   setup_dumb_nodejs
   if ((!update_available)); then
     prepare_dumb_pgadmin_assets /opt/dumb
+    prepare_dumb_chaptarr_tools /opt/dumb || exit "$?"
   fi
 
   if ((update_available)); then
@@ -537,6 +560,7 @@ EOF
       [[ -s "$candidate_dir/utils/dumb_config.json" ]] || exit 1
       [[ -s "$candidate_dir/utils/dumb_config_schema.json" ]] || exit 1
       prepare_dumb_pgadmin_assets "$candidate_dir" || exit "$?"
+      prepare_dumb_chaptarr_tools "$candidate_dir" || exit "$?"
     ); then
       rollback_dumb_update "The DUMB controller candidate failed validation"
     fi

@@ -190,6 +190,28 @@ prepare_dumb_pgadmin_assets() (
     /pgadmin/venv/bin/python "$controller_root/scripts/prepare_pgadmin_assets.py"
 )
 
+# Keep this wrapper identical in ct/dumb.sh and install/dumb-install.sh.
+prepare_dumb_chaptarr_tools() (
+  local controller_root="$1"
+  # Older controllers do not include the optional conversion tool contract.
+  [[ -f "$controller_root/scripts/install_chaptarr_tools.py" ]] || return 0
+  if $STD python3 "$controller_root/scripts/install_chaptarr_tools.py" --prefix /opt/chaptarr-tools --check; then
+    return 0
+  fi
+  # CLI-only PHP: never install or enable an HTTP server for audiobook tools.
+  $STD apt install -y \
+    php-cli \
+    php-mbstring \
+    php-xml \
+    php-curl \
+    php-zip \
+    ffmpeg \
+    build-essential \
+    cmake \
+    ninja-build || return "$?"
+  $STD python3 "$controller_root/scripts/install_chaptarr_tools.py" --prefix /opt/chaptarr-tools
+)
+
 msg_info "Installing DUMB System Dependencies"
 # SABnzbd needs official UnRAR even when GPU/non-free driver setup is disabled.
 _add_debian_nonfree "$(get_os_info codename)" || exit "$?"
@@ -340,6 +362,7 @@ fi
 $STD /pgadmin/venv/bin/python -c 'from passlib.pwd import genword; assert genword(entropy=12)'
 prepare_dumb_pgadmin_assets /opt/dumb
 msg_ok "Set up pgAdmin Environment"
+prepare_dumb_chaptarr_tools /opt/dumb || exit "$?"
 
 msg_info "Configuring DUMB"
 install -d -m 0755 \
