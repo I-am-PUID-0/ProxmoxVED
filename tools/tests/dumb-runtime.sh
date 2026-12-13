@@ -253,6 +253,11 @@ awk '
 msg_info() { :; }
 msg_ok() { :; }
 prepare_dumb_pgadmin_assets() { printf 'assets %s\n' "$1" >>"$fixture_dir/events"; }
+ffmpeg_bundle_status=0
+setup_dumb_jellyfin_ffmpeg() {
+  printf 'intel-ffmpeg\n' >>"$fixture_dir/events"
+  return "$ffmpeg_bundle_status"
+}
 chaptarr_same_head_status=0
 prepare_dumb_chaptarr_tools() {
   printf 'chaptarr-tools %s\n' "$1" >>"$fixture_dir/events"
@@ -265,12 +270,27 @@ test_node_version=24.15.0
 # shellcheck source=/dev/null
 source "$fixture_dir/same-head"
 grep -qx node "$fixture_dir/events" || fail 'same-head update did not reconcile Node.js'
+grep -qx intel-ffmpeg "$fixture_dir/events" || fail 'same-head update did not reconcile the Intel FFmpeg bundle'
 grep -qxF 'assets /opt/dumb' "$fixture_dir/events" || fail 'same-head update did not reconcile pgAdmin assets'
 grep -qxF 'chaptarr-tools /opt/dumb' "$fixture_dir/events" || fail 'same-head update did not reconcile conversion tools'
 grep -qxF 'nonfree trixie' "$fixture_dir/events" || fail 'same-head update did not prepare non-free download tools'
 for package in gpgv libvips-dev postgresql-16-pgvector par2 unrar 7zip; do
   grep -qxF "$package" "$fixture_dir/packages" || fail "same-head update did not repair $package"
 done
+
+# Bundle provisioning errors must stop before assets, controller activation or
+# application runtime work, including Bash's caller-tested subshell context.
+ffmpeg_bundle_status=43
+: >"$fixture_dir/events"
+status=0
+(
+  # shellcheck source=/dev/null
+  source "$fixture_dir/same-head"
+  printf 'complete\n' >>"$fixture_dir/events"
+) || status=$?
+[[ "$status" == 43 ]] || fail 'same-head Intel bundle failure was ignored'
+! grep -Eq '^(assets |chaptarr-tools |complete$)' "$fixture_dir/events" || fail 'native update continued after Intel bundle failure'
+ffmpeg_bundle_status=0
 
 # Conversion prerequisite failure must stop even in a caller-tested subshell.
 chaptarr_same_head_status=41

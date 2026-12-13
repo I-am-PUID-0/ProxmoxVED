@@ -161,6 +161,50 @@ setup_dumb_hwaccel() (
   setup_hwaccel "$@"
 )
 
+# Keep this wrapper identical in ct/dumb.sh and install/dumb-install.sh.
+# Silo needs Intel media drivers independently of selecting the Jellyfin server.
+setup_dumb_jellyfin_ffmpeg() (
+  local bundle=/usr/lib/jellyfin-ffmpeg package=jellyfin-ffmpeg8 candidate
+  local architecture distro_id distro_codename
+  architecture=$(dpkg --print-architecture) || return "$?"
+  [[ "$architecture" == amd64 ]] || return 0
+
+  _dumb_jellyfin_ffmpeg_ready() {
+    local ffmpeg_version ffprobe_version
+    [[ -x "$bundle/ffmpeg" && -x "$bundle/ffprobe" && -s "$bundle/lib/dri/iHD_drv_video.so" ]] || return 1
+    ffmpeg_version=$("$bundle/ffmpeg" -version 2>/dev/null) || return 1
+    ffprobe_version=$("$bundle/ffprobe" -version 2>/dev/null) || return 1
+    [[ "$ffmpeg_version" == ffmpeg\ version\ * && "$ffprobe_version" == ffprobe\ version\ * ]] || return 1
+    ffmpeg_version=${ffmpeg_version#ffmpeg version }
+    ffmpeg_version=${ffmpeg_version%%[[:space:]]*}
+    ffprobe_version=${ffprobe_version#ffprobe version }
+    ffprobe_version=${ffprobe_version%%[[:space:]]*}
+    [[ "$ffmpeg_version" == [78].*-Jellyfin* && "$ffprobe_version" == "$ffmpeg_version" ]]
+  }
+
+  # Preserve an already working family (including retained Jellyfin 7.x) offline.
+  _dumb_jellyfin_ffmpeg_ready && return 0
+  for candidate in jellyfin-ffmpeg8 jellyfin-ffmpeg7; do
+    if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$candidate" 2>/dev/null)" == installed ]]; then
+      package="$candidate"
+      break
+    fi
+  done
+  distro_id=$(get_os_info id) || return "$?"
+  distro_codename=$(get_os_info codename) || return "$?"
+  setup_deb822_repo \
+    "jellyfin" \
+    "https://repo.jellyfin.org/jellyfin_team.gpg.key" \
+    "https://repo.jellyfin.org/$distro_id" \
+    "$distro_codename" "main" "amd64" || return "$?"
+  # Never remove a retained media server/package to replace its FFmpeg family.
+  $STD apt install -y --no-install-recommends --no-remove --reinstall "$package" || return "$?"
+  if ! _dumb_jellyfin_ffmpeg_ready; then
+    msg_error "Jellyfin FFmpeg, ffprobe or the bundled Intel iHD driver is unavailable; native runtime reconciliation stopped"
+    return 100
+  fi
+)
+
 # Keep these wrappers identical in ct/dumb.sh and install/dumb-install.sh.
 setup_dumb_nodejs() (
   NODE_VERSION="24" NODE_MODULE="corepack,pnpm@^10" setup_nodejs || return "$?"
@@ -245,6 +289,7 @@ msg_ok "Installed DUMB System Dependencies"
 # Reuse core GPU selection and preserve Intel legacy OpenCL during updates.
 setup_dumb_hwaccel
 setup_ffmpeg
+setup_dumb_jellyfin_ffmpeg || exit "$?"
 setup_dumb_nodejs
 setup_go
 setup_dumb_dotnet
